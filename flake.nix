@@ -116,6 +116,7 @@
             python3Packages.flake8 # Linter
             python3Packages.pytest # Test runner
             python3Packages.mypy # Type checker
+            yamllint # YAML linter
 
             # Include SkyPilot for testing and development
             skypilot

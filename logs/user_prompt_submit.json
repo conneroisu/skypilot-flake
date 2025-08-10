@@ -61,5 +61,19 @@
     "cwd": "/home/connerohnesorge/Documents/001Repos/skypilot-flake",
     "hook_event_name": "UserPromptSubmit",
     "prompt": "polish"
+  },
+  {
+    "session_id": "6248543f-26e0-4db0-b9fd-25c1716b115e",
+    "transcript_path": "/home/connerohnesorge/.claude/projects/-home-connerohnesorge-Documents-001Repos-skypilot-flake/6248543f-26e0-4db0-b9fd-25c1716b115e.jsonl",
+    "cwd": "/home/connerohnesorge/Documents/001Repos/skypilot-flake",
+    "hook_event_name": "UserPromptSubmit",
+    "prompt": "Implement comprehensive github action ci for this project while thinking hard. "
+  },
+  {
+    "session_id": "6248543f-26e0-4db0-b9fd-25c1716b115e",
+    "transcript_path": "/home/connerohnesorge/.claude/projects/-home-connerohnesorge-Documents-001Repos-skypilot-flake/6248543f-26e0-4db0-b9fd-25c1716b115e.jsonl",
+    "cwd": "/home/connerohnesorge/Documents/001Repos/skypilot-flake",
+    "hook_event_name": "UserPromptSubmit",
+    "prompt": "Use the @flake.nix to provide yamllint and run it yourself with nix develop "
   }
 ]

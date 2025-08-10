@@ -40,5 +40,12 @@
     "cwd": "/home/connerohnesorge/Documents/001Repos/skypilot-flake",
     "hook_event_name": "Stop",
     "stop_hook_active": false
+  },
+  {
+    "session_id": "6248543f-26e0-4db0-b9fd-25c1716b115e",
+    "transcript_path": "/home/connerohnesorge/.claude/projects/-home-connerohnesorge-Documents-001Repos-skypilot-flake/6248543f-26e0-4db0-b9fd-25c1716b115e.jsonl",
+    "cwd": "/home/connerohnesorge/Documents/001Repos/skypilot-flake",
+    "hook_event_name": "Stop",
+    "stop_hook_active": false
   }
 ]

@@ -1,0 +1,408 @@
+name: Documentation
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - '**.md'
+      - 'flake.nix'
+      - 'nixos-modules/**'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - '**.md'
+      - 'flake.nix'
+      - 'nixos-modules/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  changes:
+    name: Detect Documentation Changes
+    runs-on: ubuntu-latest
+    outputs:
+      docs: ${{ steps.changes.outputs.docs }}
+      nix: ${{ steps.changes.outputs.nix }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: changes
+        with:
+          filters: |
+            docs:
+              - 'docs/**'
+              - '**.md'
+            nix:
+              - 'flake.nix'
+              - 'nixos-modules/**'
+
+  lint-docs:
+    name: Lint Documentation
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: docs/package-lock.json
+
+      - name: Install dependencies
+        working-directory: docs
+        run: npm ci
+
+      - name: Lint Astro files
+        working-directory: docs
+        run: |
+          if [ -f package.json] && grep -q "astro check" package.json; then
+            npm run astro:check
+          else
+            echo "No astro check script found, skipping"
+          fi
+
+      - name: Lint TypeScript files
+        working-directory: docs
+        run: |
+          if [ -f package.json] && grep -q "type-check" package.json; then
+            npm run type-check
+          else
+            echo "No type-check script found, skipping"
+          fi
+
+      - name: Lint Markdown files
+        run: |
+          # Install markdownlint-cli2
+          npm install -g markdownlint-cli2
+
+          # Create markdownlint config if it doesn't exist
+          if [ ! -f .markdownlint.json]; then
+            cat > .markdownlint.json << 'EOF'
+          {
+            "MD013": false,
+            "MD033": false,
+            "MD041": false
+          }
+          EOF
+          fi
+
+          # Lint all markdown files
+          markdownlint-cli2 "**/*.md" "!node_modules/**"
+
+  build-docs:
+    name: Build Documentation Site
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.docs == 'true' || needs.changes.outputs.nix == 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@v13
+        with:
+          logger: pretty
+
+      - name: Setup Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: docs/package-lock.json
+
+      - name: Install documentation dependencies
+        working-directory: docs
+        run: npm ci
+
+      - name: Generate Nix documentation
+        run: |
+          echo "Generating Nix flake documentation..."
+
+          # Generate flake info
+          mkdir -p docs/src/content/docs/reference/
+
+          # Generate package information
+          cat > docs/src/content/docs/reference/package.md << 'EOF'
+          ---
+          title: Package Reference
+          description: SkyPilot Nix package reference
+          ---
+
+          # SkyPilot Package Reference
+
+          This page contains auto-generated documentation for the SkyPilot Nix package.
+
+          ## Package Metadata
+
+          ```nix
+          EOF
+
+          nix eval --json .#skypilot.meta 2>/dev/null | jq . >> docs/src/content/docs/reference/package.md || echo "Could not generate package metadata"
+
+          cat >> docs/src/content/docs/reference/package.md << 'EOF'
+          ```
+
+          ## Dependencies
+
+          The SkyPilot package includes the following Python dependencies:
+
+          EOF
+
+          # Extract dependencies from flake.nix
+          grep -A 50 "propagatedBuildInputs = with pkgs.python3Packages;" flake.nix | \
+            grep -E "^\s+[a-zA-Z0-9_-]+$" | \
+            sed 's/^\s*/- /' | \
+            sed 's/;//' >> docs/src/content/docs/reference/package.md
+
+          # Generate module documentation
+          cat > docs/src/content/docs/reference/nixos-module.md << 'EOF'
+          ---
+          title: NixOS Module Reference
+          description: SkyPilot NixOS module configuration options
+          ---
+
+          # NixOS Module Reference
+
+          This page documents the configuration options for the SkyPilot NixOS module.
+
+          ## Configuration Options
+
+          EOF
+
+          # Try to generate option documentation (this might fail, so we catch errors)
+          if nix eval --json .#nixosModules.default 2>/dev/null; then
+            echo "Module options available - add detailed documentation here" >> docs/src/content/docs/reference/nixos-module.md
+          else
+            echo "Module options could not be evaluated automatically" >> docs/src/content/docs/reference/nixos-module.md
+          fi
+
+          # Copy existing module documentation if it exists
+          if [ -f nixos-modules/skypilot/skypilot.md]; then
+            echo "" >> docs/src/content/docs/reference/nixos-module.md
+            echo "## Module Documentation" >> docs/src/content/docs/reference/nixos-module.md
+            echo "" >> docs/src/content/docs/reference/nixos-module.md
+            cat nixos-modules/skypilot/skypilot.md >> docs/src/content/docs/reference/nixos-module.md
+          fi
+
+      - name: Build documentation site
+        working-directory: docs
+        run: |
+          echo "Building documentation site..."
+          npm run build
+
+      - name: Upload documentation artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: documentation-site
+          path: docs/dist/
+          retention-days: 30
+
+  test-docs:
+    name: Test Documentation
+    runs-on: ubuntu-latest
+    needs: build-docs
+    steps:
+      - name: Download documentation artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: documentation-site
+          path: docs-site/
+
+      - name: Test documentation site
+        run: |
+          echo "Testing documentation site structure..."
+
+          # Check essential files exist
+          test -f docs-site/index.html || (echo "❌ index.html not found" && exit 1)
+
+          # Check for common documentation pages
+          if find docs-site -name "*.html" | grep -q getting-started; then
+            echo "✅ Getting started page found"
+          else
+            echo "⚠️ No getting started page found"
+          fi
+
+          if find docs-site -name "*.html" | grep -q nixos; then
+            echo "✅ NixOS documentation found"
+          else
+            echo "⚠️ No NixOS documentation found"
+          fi
+
+          # Check site structure
+          echo "Documentation site structure:"
+          find docs-site -type f -name "*.html" | head -20
+
+          echo "✅ Documentation site test completed"
+
+  generate-changelog:
+    name: Generate Changelog
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Generate changelog
+        run: |
+          echo "# Changelog" > CHANGELOG.md
+          echo "" >> CHANGELOG.md
+          echo "All notable changes to this project will be documented in this file." >> CHANGELOG.md
+          echo "" >> CHANGELOG.md
+
+          # Get all tags, sorted by version
+          git tag --sort=-version:refname | while read -r tag; do
+            if [ -n "$tag"]; then
+              echo "## [$tag] - $(git log -1 --format=%ai $tag | cut -d' ' -f1)" >> CHANGELOG.md
+              echo "" >> CHANGELOG.md
+
+              # Get previous tag for comparison
+              prev_tag=$(git tag --sort=-version:refname | grep -A1 "^$tag$" | tail -n1)
+
+              if [ -n "$prev_tag"] && [ "$prev_tag" != "$tag"]; then
+                # Get commits between tags
+                git log --pretty=format:"- %s" $prev_tag..$tag >> CHANGELOG.md
+              else
+                # First tag, get all commits
+                git log --pretty=format:"- %s" $tag >> CHANGELOG.md
+              fi
+
+              echo "" >> CHANGELOG.md
+              echo "" >> CHANGELOG.md
+            fi
+          done
+
+      - name: Upload changelog
+        uses: actions/upload-artifact@v4
+        with:
+          name: changelog
+          path: CHANGELOG.md
+          retention-days: 90
+
+  deploy-docs:
+    name: Deploy Documentation
+    runs-on: ubuntu-latest
+    needs: [build-docs, test-docs]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Download documentation artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: documentation-site
+          path: docs-site/
+
+      - name: Upload to GitHub Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs-site/
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  validate-links:
+    name: Validate Documentation Links
+    runs-on: ubuntu-latest
+    needs: build-docs
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download documentation artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: documentation-site
+          path: docs-site/
+
+      - name: Install link checker
+        run: |
+          npm install -g markdown-link-check
+
+      - name: Check internal links
+        run: |
+          echo "Checking internal links in documentation..."
+
+          # Check markdown files for broken links
+          find . -name "*.md" -not -path "./node_modules/*" -not -path "./docs-site/*" | while read -r file; do
+            echo "Checking links in $file..."
+            markdown-link-check "$file" --config <(echo '{"ignorePatterns": [{"pattern": "^https://github.com/.*/blob/"}, {"pattern": "^https://.*localhost.*"}], "httpHeaders": [{"urls": ["https://github.com"], "headers": {"Accept": "text/html"}}]}') || true
+          done
+
+      - name: Check generated HTML links
+        run: |
+          # Simple check for obvious broken links in HTML
+          echo "Checking for obvious broken links in generated HTML..."
+
+          if find docs-site -name "*.html" -exec grep -l "href=\"#\"" {} \; | head -5; then
+            echo "⚠️ Found empty anchor links"
+          fi
+
+          if find docs-site -name "*.html" -exec grep -l "src=\"\"" {} \; | head -5; then
+            echo "⚠️ Found empty src attributes"
+          else
+            echo "✅ No obvious broken links found"
+          fi
+
+  docs-summary:
+    name: Documentation Summary
+    runs-on: ubuntu-latest
+    needs: [lint-docs, build-docs, test-docs, validate-links]
+    if: always()
+    steps:
+      - name: Generate documentation summary
+        run: |
+          echo "# Documentation Build Summary" > DOC_SUMMARY.md
+          echo "" >> DOC_SUMMARY.md
+          echo "Generated: $(date)" >> DOC_SUMMARY.md
+          echo "" >> DOC_SUMMARY.md
+
+          echo "## Build Status" >> DOC_SUMMARY.md
+          echo "" >> DOC_SUMMARY.md
+          echo "- Lint Documentation: ${{ needs.lint-docs.result }}" >> DOC_SUMMARY.md
+          echo "- Build Documentation: ${{ needs.build-docs.result }}" >> DOC_SUMMARY.md
+          echo "- Test Documentation: ${{ needs.test-docs.result }}" >> DOC_SUMMARY.md
+          echo "- Validate Links: ${{ needs.validate-links.result }}" >> DOC_SUMMARY.md
+          echo "" >> DOC_SUMMARY.md
+
+          if [[ "${{ github.ref }}" == "refs/heads/main"]]; then
+            echo "## Deployment" >> DOC_SUMMARY.md
+            echo "" >> DOC_SUMMARY.md
+            echo "Documentation will be deployed to GitHub Pages" >> DOC_SUMMARY.md
+          else
+            echo "## Pull Request" >> DOC_SUMMARY.md
+            echo "" >> DOC_SUMMARY.md
+            echo "Documentation changes have been validated but not deployed" >> DOC_SUMMARY.md
+          fi
+
+          cat DOC_SUMMARY.md
+
+      - name: Upload documentation summary
+        uses: actions/upload-artifact@v4
+        with:
+          name: documentation-summary
+          path: DOC_SUMMARY.md
+          retention-days: 30

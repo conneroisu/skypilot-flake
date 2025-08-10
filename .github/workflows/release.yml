@@ -1,0 +1,332 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to release (e.g., v1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  discussions: write
+
+jobs:
+  validate:
+    name: Validate Release
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      skypilot_version: ${{ steps.version.outputs.skypilot_version }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract version information
+        id: version
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch"]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF#refs/tags/}"
+          fi
+
+          VERSION="${TAG#v}"
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+
+          # Extract SkyPilot version from flake.nix
+          SKYPILOT_VERSION=$(grep -o 'version = "[^"]*"' flake.nix | sed 's/version = "\([^"]*\)"/\1/')
+          echo "skypilot_version=$SKYPILOT_VERSION" >> $GITHUB_OUTPUT
+
+          # Check if this is a prerelease
+          if [[ "$VERSION" =~ (alpha|beta|rc)]]; then
+            echo "is_prerelease=true" >> $GITHUB_OUTPUT
+          else
+            echo "is_prerelease=false" >> $GITHUB_OUTPUT
+          fi
+
+          echo "Release version: $VERSION"
+          echo "SkyPilot version: $SKYPILOT_VERSION"
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@v13
+        with:
+          logger: pretty
+
+      - name: Setup Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@v7
+
+      - name: Validate flake
+        run: |
+          echo "Validating flake configuration..."
+          nix flake check --cores 4 --max-jobs 4
+
+      - name: Build and test package
+        run: |
+          echo "Building SkyPilot package..."
+          nix build --cores 4 --max-jobs 4 .#skypilot
+
+          echo "Testing package functionality..."
+          ./result/bin/sky --version
+          ./result/bin/sky --help > /dev/null
+
+          echo "✅ Package validation successful"
+
+  build-artifacts:
+    name: Build Release Artifacts
+    runs-on: ubuntu-latest
+    needs: validate
+    strategy:
+      matrix:
+        system: [x86_64-linux]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@v13
+        with:
+          logger: pretty
+
+      - name: Setup Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@v7
+
+      - name: Build SkyPilot package
+        run: |
+          echo "Building SkyPilot package for ${{ matrix.system }}..."
+          nix build --cores 4 --max-jobs 4 .#skypilot
+
+      - name: Create release archive
+        run: |
+          echo "Creating release archive..."
+
+          # Create release directory
+          mkdir -p "skypilot-flake-${{ needs.validate.outputs.version }}"
+
+          # Copy essential files
+          cp flake.nix "skypilot-flake-${{ needs.validate.outputs.version }}/"
+          cp flake.lock "skypilot-flake-${{ needs.validate.outputs.version }}/"
+          cp update.sh "skypilot-flake-${{ needs.validate.outputs.version }}/"
+          cp README.md "skypilot-flake-${{ needs.validate.outputs.version }}/"
+          cp LICENSE "skypilot-flake-${{ needs.validate.outputs.version }}/"
+          cp CLAUDE.md "skypilot-flake-${{ needs.validate.outputs.version }}/"
+          cp -r nixos-modules "skypilot-flake-${{ needs.validate.outputs.version }}/"
+          cp -r tests "skypilot-flake-${{ needs.validate.outputs.version }}/"
+
+          # Create archives
+          tar -czf "skypilot-flake-${{ needs.validate.outputs.version }}-${{ matrix.system }}.tar.gz" \
+            "skypilot-flake-${{ needs.validate.outputs.version }}/"
+
+          zip -r "skypilot-flake-${{ needs.validate.outputs.version }}-${{ matrix.system }}.zip" \
+            "skypilot-flake-${{ needs.validate.outputs.version }}/"
+
+      - name: Generate checksums
+        run: |
+          echo "Generating checksums..."
+          sha256sum *.tar.gz *.zip > "checksums-${{ matrix.system }}.txt"
+          cat "checksums-${{ matrix.system }}.txt"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts-${{ matrix.system }}
+          path: |
+            *.tar.gz
+            *.zip
+            checksums-*.txt
+          retention-days: 7
+
+  test-artifacts:
+    name: Test Release Artifacts
+    runs-on: ubuntu-latest
+    needs: [validate, build-artifacts]
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts-x86_64-linux
+
+      - name: Verify checksums
+        run: |
+          echo "Verifying checksums..."
+          sha256sum -c checksums-x86_64-linux.txt
+
+      - name: Test archive extraction
+        run: |
+          echo "Testing archive extraction..."
+
+          # Test tar.gz
+          tar -tzf skypilot-flake-${{ needs.validate.outputs.version }}-x86_64-linux.tar.gz > /dev/null
+          tar -xzf skypilot-flake-${{ needs.validate.outputs.version }}-x86_64-linux.tar.gz
+
+          # Verify essential files exist
+          test -f "skypilot-flake-${{ needs.validate.outputs.version }}/flake.nix"
+          test -f "skypilot-flake-${{ needs.validate.outputs.version }}/update.sh"
+          test -d "skypilot-flake-${{ needs.validate.outputs.version }}/nixos-modules"
+
+          echo "✅ Archive validation successful"
+
+  create-release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    needs: [validate, build-artifacts, test-artifacts]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-artifacts-*
+          merge-multiple: true
+
+      - name: Generate release notes
+        id: notes
+        run: |
+          echo "Generating release notes..."
+
+          # Get previous tag
+          PREVIOUS_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
+
+          # Generate changelog
+          cat > RELEASE_NOTES.md << 'EOF'
+          # SkyPilot Nix Flake v${{ needs.validate.outputs.version }}
+
+          This release packages SkyPilot v${{ needs.validate.outputs.skypilot_version }} for Nix users.
+
+          ## What's Included
+
+          - 📦 **SkyPilot Package**: Complete Nix package with all 28 required dependencies
+          - 🛠️ **Development Environment**: Full dev shell with Python tools and SkyPilot CLI
+          - 🔄 **Automatic Updates**: Script that fetches latest releases and updates hashes
+          - 🐧 **NixOS Module**: Configurable system service integration
+          - 🧪 **VM Testing**: Comprehensive NixOS tests for validation
+          - 🎨 **Code Formatting**: Multi-language formatter (Nix, Python)
+
+          ## Installation
+
+          ### Using Nix Flakes
+          ```bash
+          # Run SkyPilot directly
+          nix run github:your-username/skypilot-flake
+
+          # Install to your system
+          nix profile install github:your-username/skypilot-flake
+
+          # Add to your flake inputs
+          inputs.skypilot-flake.url = "github:your-username/skypilot-flake/v${{ needs.validate.outputs.version }}";
+          ```
+
+          ### Using NixOS Module
+          ```nix
+          # In your NixOS configuration
+          imports = [
+            skypilot-flake.nixosModules.default
+          ];
+
+          services.skypilot = {
+            enable = true;
+            enableWebUI = true;
+            enableCluster = true;
+          };
+          ```
+
+          ## Usage
+
+          ```bash
+          # Build SkyPilot package
+          nix build .#skypilot --cores 4 --max-jobs 4
+
+          # Enter development environment
+          nix develop
+
+          # Update to latest SkyPilot version
+          ./update.sh
+
+          # Format all code
+          nix fmt
+
+          # Run comprehensive tests
+          nix flake check --cores 4 --max-jobs 4
+          ```
+
+          EOF
+
+          if [[ -n "$PREVIOUS_TAG"]]; then
+            echo "" >> RELEASE_NOTES.md
+            echo "## Changes Since $PREVIOUS_TAG" >> RELEASE_NOTES.md
+            echo "" >> RELEASE_NOTES.md
+            git log --pretty=format:"- %s" $PREVIOUS_TAG..HEAD >> RELEASE_NOTES.md
+            echo "" >> RELEASE_NOTES.md
+          fi
+
+          cat >> RELEASE_NOTES.md << 'EOF'
+
+          ## Verification
+
+          All release artifacts include SHA256 checksums for verification:
+
+          ```bash
+          # Verify checksums
+          sha256sum -c checksums-x86_64-linux.txt
+          ```
+
+          ## Support
+
+          - 📖 [Documentation](https://github.com/your-username/skypilot-flake)
+          - 🐛 [Report Issues](https://github.com/your-username/skypilot-flake/issues)
+          - 💬 [Discussions](https://github.com/your-username/skypilot-flake/discussions)
+
+          ---
+
+          🤖 Generated with [Claude Code](https://claude.ai/code)
+          EOF
+
+          echo "Release notes generated"
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.validate.outputs.tag || inputs.tag }}
+          name: "SkyPilot Nix Flake v${{ needs.validate.outputs.version }}"
+          body_path: RELEASE_NOTES.md
+          files: |
+            *.tar.gz
+            *.zip
+            checksums-*.txt
+          prerelease: ${{ needs.validate.outputs.is_prerelease == 'true' }}
+          draft: false
+          generate_release_notes: false
+          discussion_category_name: "Releases"
+
+  update-latest:
+    name: Update Latest Tag
+    runs-on: ubuntu-latest
+    needs: [validate, create-release]
+    if: needs.validate.outputs.is_prerelease == 'false'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Update latest tag
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Delete existing latest tag locally and remotely
+          git tag -d latest 2>/dev/null || true
+          git push origin :refs/tags/latest 2>/dev/null || true
+
+          # Create new latest tag
+          git tag latest
+          git push origin latest
+
+          echo "✅ Updated latest tag to v${{ needs.validate.outputs.version }}"

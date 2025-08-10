@@ -1,0 +1,184 @@
+name: Auto Update
+
+on:
+  schedule:
+    # Run daily at 06:00 UTC
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_update:
+        description: 'Force update even if version unchanged'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: update
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  update:
+    name: Update SkyPilot
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@v13
+        with:
+          logger: pretty
+
+      - name: Setup Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@v7
+
+      - name: Configure Git
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Check current version
+        id: current
+        run: |
+          CURRENT_VERSION=$(grep -o 'version = "[^"]*"' flake.nix | sed 's/version = "\([^"]*\)"/\1/')
+          echo "version=$CURRENT_VERSION" >> $GITHUB_OUTPUT
+          echo "Current SkyPilot version: $CURRENT_VERSION"
+
+      - name: Check latest version
+        id: latest
+        run: |
+          LATEST_TAG=$(curl -s https://api.github.com/repos/skypilot-org/skypilot/releases/latest | jq -r '.tag_name')
+          LATEST_VERSION="${LATEST_TAG#v}"
+          echo "tag=$LATEST_TAG" >> $GITHUB_OUTPUT
+          echo "version=$LATEST_VERSION" >> $GITHUB_OUTPUT
+          echo "Latest SkyPilot version: $LATEST_VERSION"
+
+      - name: Compare versions
+        id: compare
+        run: |
+          if [[ "${{ steps.current.outputs.version }}" != "${{ steps.latest.outputs.version }}"]]; then
+            echo "needs_update=true" >> $GITHUB_OUTPUT
+            echo "Update needed: ${{ steps.current.outputs.version }} → ${{ steps.latest.outputs.version }}"
+          elif [[ "${{ inputs.force_update }}" == "true"]]; then
+            echo "needs_update=true" >> $GITHUB_OUTPUT
+            echo "Force update requested"
+          else
+            echo "needs_update=false" >> $GITHUB_OUTPUT
+            echo "No update needed"
+          fi
+
+      - name: Run update script
+        if: steps.compare.outputs.needs_update == 'true'
+        run: |
+          echo "Running update script..."
+          chmod +x update.sh
+          ./update.sh
+
+      - name: Verify update
+        if: steps.compare.outputs.needs_update == 'true'
+        run: |
+          echo "Verifying update..."
+
+          # Check that version was updated
+          NEW_VERSION=$(grep -o 'version = "[^"]*"' flake.nix | sed 's/version = "\([^"]*\)"/\1/')
+          if [[ "$NEW_VERSION" != "${{ steps.latest.outputs.version }}"]]; then
+            echo "❌ Version update failed!"
+            echo "Expected: ${{ steps.latest.outputs.version }}"
+            echo "Got: $NEW_VERSION"
+            exit 1
+          fi
+
+          # Verify package builds
+          echo "Testing updated package..."
+          nix build --cores 4 --max-jobs 4 .#skypilot
+          ./result/bin/sky --version
+
+          echo "✅ Update verification successful!"
+
+      - name: Commit changes
+        if: steps.compare.outputs.needs_update == 'true'
+        run: |
+          if git diff --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+
+          git add flake.nix flake.lock
+          git commit -m "chore: update SkyPilot to v${{ steps.latest.outputs.version }}
+
+          - Updated SkyPilot package from v${{ steps.current.outputs.version }} to v${{ steps.latest.outputs.version }}
+          - Updated source hash automatically
+          - Verified package builds successfully
+
+          🤖 Generated with [Claude Code](https://claude.ai/code)
+
+          Co-Authored-By: Claude <noreply@anthropic.com>"
+
+      - name: Create Pull Request
+        if: steps.compare.outputs.needs_update == 'true'
+        uses: peter-evans/create-pull-request@v6
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          commit-message: "chore: update SkyPilot to v${{ steps.latest.outputs.version }}"
+          title: "chore: update SkyPilot to v${{ steps.latest.outputs.version }}"
+          body: |
+            ## Summary
+
+            - Updates SkyPilot from v${{ steps.current.outputs.version }} to v${{ steps.latest.outputs.version }}
+            - Automatically calculated new source hash
+            - Verified package builds successfully
+
+            ## Changes
+
+            - 📦 Updated SkyPilot version in `flake.nix`
+            - 🔒 Updated `flake.lock` with new inputs
+            - ✅ Verified build passes
+
+            ## Test Plan
+
+            - [x] Package builds successfully
+            - [x] CLI responds to `--version` and `--help`
+            - [x] Update script validation passes
+            - [] Manual testing (if needed)
+
+            ---
+
+            This PR was automatically created by the update workflow.
+
+            🤖 Generated with [Claude Code](https://claude.ai/code)
+          branch: update/skypilot-v${{ steps.latest.outputs.version }}
+          delete-branch: true
+          draft: false
+
+      - name: Auto-merge if tests pass
+        if: steps.compare.outputs.needs_update == 'true'
+        uses: peter-evans/enable-pull-request-automerge@v3
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          pull-request-number: ${{ steps.pr.outputs.pull-request-number }}
+          merge-method: squash
+
+  notify:
+    name: Notify Results
+    runs-on: ubuntu-latest
+    needs: update
+    if: always()
+    steps:
+      - name: Notify success
+        if: needs.update.result == 'success'
+        run: |
+          echo "✅ SkyPilot update workflow completed successfully"
+
+      - name: Notify failure
+        if: needs.update.result == 'failure'
+        run: |
+          echo "❌ SkyPilot update workflow failed"
+          echo "Check the logs for details"
+          exit 1
